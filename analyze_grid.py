@@ -602,9 +602,6 @@ CAP_SERVICE = {"mouse": 0.95, "elephant": 5.44}   # s per round on a capacity-1.
 CAP_THINK = 18.0
 CAP_CV = 0.30
 NODE_CAPACITY = {"orin-20": 0.30}                  # node label; unlabelled nodes = 1.0 (--capacity)
-SLOW_S = 30.0                                      # "slow round" threshold for fig12
-
-
 def cap(host):
     return NODE_CAPACITY.get(host, 1.0)
 
@@ -795,13 +792,12 @@ def fig_placement_timeline(R, out, frac="0.5", n=20, rep=1):
     save(fig, out, f"fig11_placement_timeline_N{n}_{MIX_SHORT[frac].strip('.').replace('/', '-')}_r{rep}")
 
 
-def fig_slow_rounds(R, out):
-    """fig12: which node the slow rounds (> SLOW_S, or timed out) come from."""
-    d = R[R["node"].notna()].copy()
-    d["slow"] = (d["latency_s"] > SLOW_S) | d["failed"]
-    cnt = (d[d["slow"]].assign(lowcap=lambda x: x["node"].isin(low_capacity_hosts()))
+def fig_timeouts_by_node(R, out):
+    """fig12: which node the timed out rounds come from."""
+    d = R[R["node"].notna() & (R["timed_out"] != 0)].copy()
+    cnt = (d.assign(lowcap=lambda x: x["node"].isin(low_capacity_hosts()))
            .groupby(["frac", "N", "policy", "lowcap"]).size() / 5).rename("per_run")
-    tot = d.groupby(["frac", "N", "policy"]).size() / 5
+    tot = R[R["node"].notna()].groupby(["frac", "N", "policy"]).size() / 5
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
     seg = [(True, low_capacity_txt(), INK), (False, others_txt(), "#b9b8b3")]
     for c, n in enumerate(NS):
@@ -830,12 +826,12 @@ def fig_slow_rounds(R, out):
         ax.grid(axis="x", visible=False)
         ax.margins(y=0.18)
         ax.set_title(f"N={n}")
-    axes[0].set_ylabel(f"rounds > {SLOW_S:.0f} s or timed out, per run\n(mean of 5 reps; % of all rounds)")
+    axes[0].set_ylabel("timed out rounds, per run\n(mean of 5 reps; % of all rounds)")
     h = [plt.Rectangle((0, 0), 1, 1, color=color, label=lab) for _, lab, color in seg]
     fig.legend(handles=h, loc="upper center", bbox_to_anchor=(0.5, 0.955), ncol=2)
-    fig.suptitle("Where slow rounds come from (CAP = Intelligent, RN = RandomNode, CWR = CapacityWeightedRandom)", y=0.99)
+    fig.suptitle("Where timeouts come from (CAP = Intelligent, RN = RandomNode, CWR = CapacityWeightedRandom)", y=0.99)
     fig.tight_layout(rect=(0, 0.02, 1, 0.92))
-    save(fig, out, "fig12_slow_rounds_by_node")
+    save(fig, out, "fig12_timeouts_by_node")
 
 
 # --------------------------------------------------------------------------
@@ -887,7 +883,7 @@ def main():
     fig_model_check(M, a.out)
     for frac, n in [("0.5", 20), ("0.5", 5)]:
         fig_placement_timeline(R, a.out, frac=frac, n=n, rep=1)
-    fig_slow_rounds(R, a.out)
+    fig_timeouts_by_node(R, a.out)
 
     # node share table
     share = (R[R["ok"]].groupby(["frac", "N", "policy"])["node"].value_counts(normalize=True)
