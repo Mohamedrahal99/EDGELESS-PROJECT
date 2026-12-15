@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 use futures::{SinkExt, StreamExt};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static OLLAMA_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 pub struct OllamaResourceSpec {}
 
@@ -37,6 +41,13 @@ struct ChatCommand {
     history_id: String,
     prompt: String,
     resource_id: edgeless_api::function_instance::ComponentId,
+    workflow_id: String,
+    agent_class: String,
+    instrumentation: bool,
+    request_sequence: u64,
+    dataplane_created_unix_s: f64,
+    enqueued_unix_s: f64,
+    enqueued_at: Instant,
     reply_sender: tokio::sync::oneshot::Sender<anyhow::Result<(edgeless_api::function_instance::InstanceId, String)>>,
 }
 
@@ -95,6 +106,8 @@ impl OllamaResource {
         model_name: String,
         instance_id: edgeless_api::function_instance::InstanceId,
         sender: futures::channel::mpsc::UnboundedSender<OllamaCommand>,
+        workflow_id: String,
+        agent_class: String,
     ) -> anyhow::Result<Self> {
         let mut dataplane_handle = dataplane_handle;
         let mut telemetry_handle = telemetry_handle;
@@ -120,6 +133,18 @@ impl OllamaResource {
                     }
                 };
 
+                // ConversationMem sends the full dialogue, so inspect only
+                // the newest request to avoid classifying later rounds from
+                // old instrumentation text in the conversation history.
+                let latest_request = prompt.rsplit("### REQUEST").next().unwrap_or(&prompt);
+                let instrumentation = latest_request.contains("Compared with the telemetry you assessed earlier")
+                    || latest_request.contains("Which sensor did you first identify");
+                let request_sequence = OLLAMA_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let dataplane_created_unix_s = created.secs as f64 + created.nsecs as f64 / 1e9;
+                let enqueued_at = Instant::now();
+                let enqueued_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64()).unwrap_or_default();
+
                 let (reply_sender, reply_receiver) =
                     tokio::sync::oneshot::channel::<anyhow::Result<(edgeless_api::function_instance::InstanceId, String)>>();
                 let _ = sender
@@ -128,6 +153,13 @@ impl OllamaResource {
                         history_id: history_id.clone(),
                         prompt,
                         resource_id: instance_id.function_id,
+                        workflow_id: workflow_id.clone(),
+                        agent_class: agent_class.clone(),
+                        instrumentation,
+                        request_sequence,
+                        dataplane_created_unix_s,
+                        enqueued_unix_s,
+                        enqueued_at,
                         reply_sender,
                     }))
                     .await;
@@ -189,6 +221,11 @@ impl OllamaResourceProvider {
                 match command {
                     OllamaCommand::Chat(cmd) => {
                         if let Some(target) = targets.get(&cmd.resource_id) {
+                            let dispatch_at = Instant::now();
+                            let dispatch_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64()).unwrap_or_default();
+                            let queue_wait_s = dispatch_at.duration_since(cmd.enqueued_at).as_secs_f64();
+                            let ollama_call_at = Instant::now();
                             let result = ollama
                                 .send_chat_messages_with_history(
                                     ollama_rs::generation::chat::request::ChatMessageRequest::new(
@@ -198,6 +235,19 @@ impl OllamaResourceProvider {
                                     cmd.history_id.clone(),
                                 )
                                 .await;
+                            let completed_at = Instant::now();
+                            let completed_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64()).unwrap_or_default();
+                            log::info!(
+                                "OLLAMA_CLIENT_REQUEST_TIMING request_sequence={} workflow_id={} resource_id={} agent_class={} instrumentation={} dataplane_created_unix_s={:.6} enqueued_unix_s={:.6} dispatch_unix_s={:.6} completed_unix_s={:.6} dataplane_to_dispatch_s={:.6} provider_queue_wait_s={:.6} ollama_call_s={:.6} total_client_queue_s={:.6}",
+                                cmd.request_sequence, cmd.workflow_id, cmd.resource_id,
+                                cmd.agent_class, cmd.instrumentation, cmd.dataplane_created_unix_s,
+                                cmd.enqueued_unix_s, dispatch_unix_s, completed_unix_s,
+                                (dispatch_unix_s - cmd.dataplane_created_unix_s).max(0.0),
+                                queue_wait_s,
+                                completed_at.duration_since(ollama_call_at).as_secs_f64(),
+                                completed_at.duration_since(cmd.enqueued_at).as_secs_f64(),
+                            );
                             let response = match result {
                                 Ok(res) => Ok((*target, res.message.unwrap().content)),
                                 Err(err) => anyhow::Result::Err(anyhow::anyhow!(
@@ -256,7 +306,13 @@ impl edgeless_api::resource_configuration::ResourceConfigurationAPI<edgeless_api
             }
         };
 
-        match OllamaResource::new(dataplane_handle, telemetry_handle, model.to_string(), new_id, lck.sender.clone()).await {
+        let workflow_id = instance_specification.workflow_id.clone();
+        let agent_class = instance_specification.configuration
+            .get("agent_class").cloned().unwrap_or_else(|| "unknown".to_string());
+        match OllamaResource::new(
+            dataplane_handle, telemetry_handle, model.to_string(), new_id,
+            lck.sender.clone(), workflow_id, agent_class,
+        ).await {
             Ok(resource) => {
                 lck.instances.insert(new_id.function_id, resource);
                 return Ok(edgeless_api::common::StartComponentResponse::InstanceId(new_id));

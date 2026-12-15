@@ -15,5 +15,6 @@
     ],
     "rust-analyzer.linkedProjects": [
         "Cargo.toml","functions/mem/Cargo.toml"
-    ]
+    ],
+    "antigravity.enableInlineDiff": true
 }

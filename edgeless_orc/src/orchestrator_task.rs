@@ -902,7 +902,7 @@ impl OrchestratorTask {
         }
         let mut others: f64 = 0.0;
         for agents in per_node.values() {
-            let p = crate::intelligent::predict(agents, self.intelligent.service_cv, self.intelligent.max_iterations);
+            let p = crate::intelligent::predict(agents,self.intelligent.max_iterations);
             others = others.max(p.max_cycle_s);
         }
         (candidates, others)
@@ -936,7 +936,38 @@ impl OrchestratorTask {
         } else {
             crate::intelligent::choose(&candidates, arriving, others, &self.intelligent)?
         };
+        // Emit the prediction for the node actually selected, with stable IDs
+        // that let analysis join it to the workflow's measured rounds.
+        if let Some(candidate) = candidates.iter().find(|c| c.node == decision.node) {
+            let mut placed_agents = candidate.agents.clone();
+            placed_agents.push(arriving);
+            let prediction = crate::intelligent::predict_on_with_params(
+                &placed_agents, candidate.capacity, &self.intelligent,
+            );
+            let last = placed_agents.len().saturating_sub(1);
+            let timestamp_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs_f64()).unwrap_or_default();
+            let class_name = self.intelligent.classes.iter()
+                .find(|(_, p)| (p.service_s - profile.service_s).abs() < 1e-9
+                    && (p.think_s - profile.think_s).abs() < 1e-9
+                    && (p.service_cv - profile.service_cv).abs() < 1e-9)
+                .map(|(name, _)| name.as_str()).unwrap_or("custom");
+            let run_id = std::env::var("EDGELESS_RUN_ID").unwrap_or_else(|_| "unknown".to_string());
+            log::info!(
+                "CAP_SELECTED_PREDICTION timestamp_unix={:.6} run_id={} workflow_id={} population={} agent_class={} node_id={} service_demand_s={:.9} think_time_s={:.9} service_cv={:.9} predicted_response_s={:.9} predicted_queueing_s={:.9} predicted_cycle_s={:.9} predicted_class_throughput={:.12} predicted_total_throughput={:.12} server_occupancy={:.9} think_occupancy={:.9} predicted_inference_agents={:.9} predicted_thinking_agents={:.9} predicted_utilisation={:.9} converged={} iterations={} final_residual_s={:.12} equation_10_satisfied={}",
+                timestamp_unix, run_id, workflow_id, prediction.population, class_name, decision.node,
+                profile.effective_service(0.0), profile.think_s, profile.service_cv,
+                prediction.response_s[last], prediction.queueing_s[last], prediction.cycle_s[last],
+                prediction.throughput_per_s[last], prediction.total_throughput_per_s,
+                prediction.server_occupancy[last], prediction.think_occupancy[last],
+                prediction.inference_population, prediction.thinking_population, prediction.utilisation,
+                prediction.converged, prediction.iterations, prediction.final_residual_s,
+                prediction.equation_10_satisfied,
+            );
+        }
         self.agent_since.entry(workflow_id.to_string()).or_insert_with(std::time::Instant::now);
+        eprintln!("CAP_VERSION=NEW_IMPLEMENTATION");
         log::info!(
             "Placement: {} -> node {} (workflow {}, {}: predicted max cycle {:.1} s, best {:.1} s, \
              delta slowdown {:.3}, own slowdown {:.2}, admissible {}/{})",

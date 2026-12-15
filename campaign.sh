@@ -14,12 +14,13 @@
 #   <run>_nodes.csv       node telemetry sampled every 5 s (gpu, power, mem, load)
 #   <run>_instances.txt   proxy_cli show node instances, taken while running
 #   <run>_fids.txt        controller journal: fid -> workflow, component
-#   <run>_placement.txt   orchestrator placement log (RandomNode only)
+#   <run>_placement.txt   placement decisions and CAP prediction records
+#   <run>_lifecycle.csv   workflow start/stop events for population counts
 
 set -u
 cd /home/EDGELESS-PROJECT
 
-POLICIES="${POLICIES:-RandomNode}"
+POLICIES="${POLICIES:-Intelligent}"
 REPS="${REPS:-5}"
 HORIZON="${HORIZON:-60}"
 COMPRESSION="${COMPRESSION:-1200}"
@@ -124,7 +125,7 @@ run_cell () {
     pkill -f "proxy_cli show node health" 2>/dev/null
 
     journalctl -u edgeless-orc.service --since "@$(cat /tmp/run_start)" --no-pager \
-        | grep "Placement:" > "$OUT/${run}_placement.txt" 2>/dev/null
+        | grep -E "CAP_SELECTED_PREDICTION|Placement:" > "$OUT/${run}_placement.txt" 2>/dev/null
 
     echo "    telemetry=$(( $(wc -l < "$OUT/${run}_nodes.csv") - 1 )) samples" \
          "instances=$(grep -c '\[' "$OUT/${run}_instances.txt" 2>/dev/null || echo 0)" \

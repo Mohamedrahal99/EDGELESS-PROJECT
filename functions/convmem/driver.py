@@ -58,13 +58,14 @@ class AnswerHandler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n).decode("utf-8", "replace")
         recv_t = time.perf_counter()
+        recv_unix = time.time()
         # path is /answer/<tag>  (each workflow's poster has its own URL)
         m = re.match(r"^/answer/([^/]+)/?$", self.path)
         tag = m.group(1) if m else "default"
         with ANSWER_LOCK:
             q = ANSWER_QUEUES.get(tag)
         if q is not None:
-            q.put((recv_t, body))
+            q.put((recv_t, recv_unix, body))
         else:
             print(f"[warn] answer for unknown tag '{tag}' ({n} B)", flush=True)
         self.send_response(200)
@@ -179,7 +180,7 @@ def pick_class(args, rng, i, n):
 
 
 def agent_lifecycle(args, i, plan, agent_class, t0, deadline, tmpdir, summaries,
-                    write_row, started, live):
+                    write_row, write_lifecycle, started, live):
     """One agent: wait for its arrival time, then run `rounds` rounds on a fresh
     workflow instance; if restart, stop it, redeploy a fresh one and repeat until
     the run duration is over. `live` maps agent -> running workflow id, so the
@@ -199,9 +200,13 @@ def agent_lifecycle(args, i, plan, agent_class, t0, deadline, tmpdir, summaries,
         answer_url = f"http://{args.answer_host}:{args.answer_port}/answer/{tag}"
         wf_path = render_workflow(args.workflow, os.path.join(tmpdir, f"wf_{tag}.json"),
                                   answer_url, args.model, agent_class)
+        workflow_start_unix = time.time()
         sid = workflow_start(args.cli, wf_path)
         live[i] = sid
         cls = uc.meta.get("agent_class", {}).get("class", "uniform")
+        write_lifecycle({"event": "start", "timestamp_unix": workflow_start_unix,
+                         "agent": i, "cycle": cycle, "wf_id": sid,
+                         "agent_class": cls})
         print(f"[{tag}] t+{time.time()-t0:.0f}s workflow {sid} started [{cls}] "
               f"rounds={plan['rounds']}", flush=True)
         started.append(uc)
@@ -210,6 +215,9 @@ def agent_lifecycle(args, i, plan, agent_class, t0, deadline, tmpdir, summaries,
             summaries.append(run_session(a, tag, uc, args.ingress, sid, write_row))
         finally:
             live.pop(i, None)
+            write_lifecycle({"event": "stop", "timestamp_unix": time.time(),
+                             "agent": i, "cycle": cycle, "wf_id": sid,
+                             "agent_class": cls})
             workflow_stop(args.cli, sid)
             print(f"[{tag}] t+{time.time()-t0:.0f}s workflow stopped", flush=True)
         if not plan["restart"]:
@@ -243,7 +251,7 @@ def run_session(args, tag, uc, ingress, sid, rounds_writer):
 
         attempts = 0
         max_attempts = 1 + (args.max_retries if args.on_timeout == "retry" else 0)
-        answer, t_recv, timed_out, platform_error = "", None, False, ""
+        answer, t_recv, t_recv_unix, timed_out, platform_error = "", None, None, False, ""
         cut = False   # round interrupted by the run deadline, not a platform timeout
 
         while attempts < max_attempts:
@@ -262,17 +270,17 @@ def run_session(args, tag, uc, ingress, sid, rounds_writer):
                 print(f"[{tag}] POST failed on round {task['idx']}: {e}", flush=True)
                 posted = False
 
-            answer, t_recv, timed_out, platform_error = "", None, False, ""
+            answer, t_recv, t_recv_unix, timed_out, platform_error = "", None, None, False, ""
             if posted:
                 wait = args.answer_timeout
                 if args.deadline:
                     wait = min(wait, max(0.0, args.deadline - time.time()))
                 try:
-                    t_recv, answer = q.get(timeout=wait)
+                    t_recv, t_recv_unix, answer = q.get(timeout=wait)
                     # the function propagates a failed round as ###ERROR ...
                     if answer.startswith("###ERROR"):
                         platform_error = answer.strip()
-                        answer, t_recv, timed_out = "", None, True
+                        answer, t_recv, t_recv_unix, timed_out = "", None, None, True
                         print(f"[{tag}] round {task['idx']}: platform reported "
                               f"{platform_error}", flush=True)
                 except queue.Empty:
@@ -322,7 +330,7 @@ def run_session(args, tag, uc, ingress, sid, rounds_writer):
             # belt and braces: a stale answer can never enter the results
             print(f"[{tag}] round {task['idx']}: negative latency, stale answer "
                   f"discarded", flush=True)
-            latency, answer, timed_out = None, "", True
+            latency, answer, t_recv_unix, timed_out = None, "", None, True
         if t_recv:
             last_recv = t_recv
 
@@ -340,6 +348,7 @@ def run_session(args, tag, uc, ingress, sid, rounds_writer):
             "attempts": attempts,
             "error": "cut_at_deadline" if cut else platform_error,
             "t_send_unix": round(time.time() - (time.perf_counter() - t_send), 3),
+            "t_recv_unix": round(t_recv_unix, 6) if t_recv_unix else "",
             # instrumentation queries probe conversational state rather than
             # represent operator behaviour: excluded from headline results
             "agent_class": uc.meta.get("agent_class", {}).get("class", "uniform"),
@@ -544,7 +553,7 @@ def main():
               "sim_hour", "event", "prompt_bytes", "answer_bytes",
               "prompt_tokens_est", "answer_tokens_est",
               "latency_s", "timed_out", "attempts", "error",
-              "t_send_unix", "prompt", "answer"]
+              "t_send_unix", "t_recv_unix", "prompt", "answer"]
     fcsv = open(rounds_path, "w", newline="")
     writer = csv.DictWriter(fcsv, fieldnames=fields)
     writer.writeheader()
@@ -554,6 +563,19 @@ def main():
         with wlock:
             writer.writerow(rec)
             fcsv.flush()
+
+    lifecycle_path = os.path.join(args.out_dir, f"{run_id}_lifecycle.csv")
+    flifecycle = open(lifecycle_path, "w", newline="")
+    lifecycle_fields = ["event", "timestamp_unix", "agent", "cycle", "wf_id", "agent_class"]
+    lifecycle_csv = csv.DictWriter(flifecycle, fieldnames=lifecycle_fields)
+    lifecycle_csv.writeheader()
+    lifecycle_lock = threading.Lock()
+
+    def write_lifecycle(rec):
+        with lifecycle_lock:
+            lifecycle_csv.writerow(rec)
+            flifecycle.flush()
+
 
     sessions, summaries, threads = [], [], []
     live = {}   # scheduled mode: agent -> running workflow id
@@ -579,7 +601,7 @@ def main():
                 t = threading.Thread(
                     target=agent_lifecycle,
                     args=(args, i, pl, cls_, t0, deadline, tmpdir, summaries,
-                          write_row, started, live),
+                          write_row, write_lifecycle, started, live),
                     daemon=True)
                 t.start()
                 threads.append(t)
@@ -619,8 +641,12 @@ def main():
                 wf_path = render_workflow(args.workflow,
                                           os.path.join(tmpdir, f"wf_{tag}.json"),
                                           answer_url, args.model, agent_class)
+                workflow_start_unix = time.time()
                 sid = workflow_start(args.cli, wf_path)
                 cls = uc.meta.get("agent_class", {}).get("class", "uniform")
+                write_lifecycle({"event": "start", "timestamp_unix": workflow_start_unix,
+                                 "agent": i, "cycle": 0, "wf_id": sid,
+                                 "agent_class": cls})
                 print(f"[{tag}] workflow {sid} started  [{cls}]", flush=True)
             sessions.append((tag, sid, uc))
 
@@ -645,9 +671,14 @@ def main():
 
     finally:
         if not args.no_workflow_control:
+            stop_time = time.time()
             for sid in (list(live.values()) if scheduled else [s for (_, s, _) in sessions]):
+                write_lifecycle({"event": "stop", "timestamp_unix": stop_time,
+                                 "agent": "", "cycle": "", "wf_id": sid,
+                                 "agent_class": ""})
                 workflow_stop(args.cli, sid)
         fcsv.close()
+        flifecycle.close()
         srv.shutdown()
         shutil.rmtree(tmpdir, ignore_errors=True)
 

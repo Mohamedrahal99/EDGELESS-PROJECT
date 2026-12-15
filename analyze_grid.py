@@ -31,10 +31,11 @@ from scipy import stats
 
 FRACS = ["0.0", "0.5", "1.0"]
 NS = [5, 20]
-POLICIES = ["CapacityWeightedRandom", "Intelligent", "RandomNode"]
+POLICIES = ["CapacityWeightedRandom", "Intelligent", "NewCAP", "RandomNode"]
 POL_LABEL = {"CapacityWeightedRandom": "CapacityWeightedRandom",
-             "Intelligent": "Intelligent (CAP)", "RandomNode": "RandomNode"}
-POL_COLOR = {"CapacityWeightedRandom": "#27917c", "Intelligent": "#2a78d6", "RandomNode": "#eb6834"}
+             "Intelligent": "Old CAP", "NewCAP": "New CAP", "RandomNode": "RandomNode"}
+POL_COLOR = {"CapacityWeightedRandom": "#27917c", "Intelligent": "#2a78d6",
+             "NewCAP": "#8e44ad", "RandomNode": "#eb6834"}
 CLASS_LS = {"mouse": "-", "elephant": "--"}
 CLASS_MK = {"mouse": "o", "elephant": "s"}
 MIX_LABEL = {"0.0": "all mice", "0.5": "50/50", "1.0": "all elephants"}
@@ -82,6 +83,18 @@ def run_files(root):
                         yield frac, pol, n, rep, base
 
 
+def new_cap_run_files(root):
+    """New implementation data stored in the separate *-new-cap directories."""
+    if not root:
+        return
+    for frac in FRACS:
+        for n in NS:
+            for rep in range(1, 6):
+                base = os.path.join(root, f"{frac}-new-cap", f"var_Intelligent_N{n}_r{rep}_")
+                if os.path.exists(base + "summary.json"):
+                    yield frac, "NewCAP", n, rep, base
+
+
 def load_placement(path):
     """workflow id -> serving node host (prefer explicit ollama placement if present)."""
     wf2host = {}
@@ -96,9 +109,10 @@ def load_placement(path):
     return wf2host
 
 
-def load_all(root):
+def load_all(root, new_cap_root=None):
     rounds, nodes, runs = [], [], []
-    for frac, pol, n, rep, base in run_files(root):
+    files = list(run_files(root)) + list(new_cap_run_files(new_cap_root))
+    for frac, pol, n, rep, base in files:
         key = dict(frac=frac, policy=pol, N=n, rep=rep)
         r = pd.read_csv(base + "rounds.csv",
                         usecols=["session", "agent", "cycle", "wf_id", "agent_class", "round",
@@ -286,7 +300,14 @@ def grouped_dots(ax, PR, metric, n, ylabel, logy=False):
             jitter = np.linspace(-0.08, 0.08, len(v))
             ax.scatter(xs[j] + jitter, v, s=12, color=INK2, zorder=3, linewidths=0)
         ax.bar(xs, means, width=w - 0.04, color=POL_COLOR[pol], alpha=0.85, zorder=2)
-        ax.errorbar(xs, means, yerr=cis, fmt="none", ecolor=INK, elinewidth=1, capsize=3, zorder=4)
+        # Matplotlib versions in the system environment reject an all-NaN
+        # error array. Sparse campaigns can legitimately have no runs for a
+        # policy/cell, so draw whiskers only where a CI is available.
+        valid = np.isfinite(means) & np.isfinite(cis)
+        if valid.any():
+            ax.errorbar(np.asarray(xs)[valid], np.asarray(means)[valid],
+                        yerr=np.asarray(cis)[valid], fmt="none", ecolor=INK,
+                        elinewidth=1, capsize=3, zorder=4)
     ax.set_xticks(x)
     ax.set_xticklabels([MIX_LABEL[f] for f in FRACS])
     ax.set_ylabel(ylabel)
@@ -598,7 +619,7 @@ def fig_node_latency(R, out, n=20):
 # --------------------------------------------------------------------------
 # CAP's queueing model, re-implemented from edgeless_orc/src/intelligent.rs
 # (predict_on, Params::default) so measured latency can be checked against it.
-CAP_SERVICE = {"mouse": 0.95, "elephant": 5.44}   # s per round on a capacity-1.0 node
+CAP_SERVICE = {"mouse": 1.551, "elephant": 6.268}   # isolated calibration means (s/round)
 CAP_THINK = 18.0
 CAP_CV = 0.30
 NODE_CAPACITY = {"orin-20": 0.30}                  # node label; unlabelled nodes = 1.0 (--capacity)
@@ -703,7 +724,9 @@ def fig_model_check(M, out):
     lo, hi = 0.5, max(M["pred_slow"].max(), M["meas_slow"].max()) * 1.3
     for k, cls in enumerate(["mouse", "elephant"]):
         ax = axes[k]
-        for pol in POLICIES:
+        # This offline check reimplements the previous MVA predictor. New CAP
+        # predictions are emitted by Rust and should not be judged against it.
+        for pol in [p for p in POLICIES if p != "NewCAP"]:
             g = M[(M["cls"] == cls) & (M["policy"] == pol)]
             lowcap = g["node"].isin(low_capacity_hosts())
             ax.scatter(g.loc[~lowcap, "pred_slow"], g.loc[~lowcap, "meas_slow"], s=9, alpha=0.35,
@@ -816,7 +839,7 @@ def fig_timeouts_by_node(R, out):
                 ax.text(x, base, f"{base:.0f}\n({ptxt})" if base else "0", ha="center",
                         va="bottom", fontsize=8, color=INK2)
                 xt.append(x)
-                xl.append({"Intelligent": "CAP", "RandomNode": "RN",
+                xl.append({"Intelligent": "Old CAP", "NewCAP": "New CAP", "RandomNode": "RN",
                            "CapacityWeightedRandom": "CWR"}[pol])
             ax.text(j * 2.6 + 0.5, -0.16, MIX_LABEL[frac], transform=ax.get_xaxis_transform(),
                     ha="center", va="top", fontsize=9)
@@ -839,6 +862,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="results/campaign")
     ap.add_argument("--out", default="results/campaign/plots_grid")
+    ap.add_argument("--new-cap-root", default=None,
+                    help="root containing 0.0-new-cap, 0.5-new-cap, and 1.0-new-cap")
     ap.add_argument("--paper", action="store_true", help="no figure titles")
     ap.add_argument("--capacity", default="orin-20=0.30",
                     help="node capacity labels used by the runs, e.g. "
@@ -852,7 +877,7 @@ def main():
     os.makedirs(os.path.join(a.out, "tables"), exist_ok=True)
 
     print("loading ...")
-    R, Nd, runs = load_all(a.root)
+    R, Nd, runs = load_all(a.root, a.new_cap_root)
     print(f"  {len(runs)} runs, {len(R)} rounds, unmapped rounds: {int(runs['unmapped'].sum())}")
     R["inflight"] = in_flight(R)
     E = energy_per_run(Nd, runs)
@@ -878,7 +903,9 @@ def main():
     fig_paired(PR, a.out)
     fig_node_latency(R, a.out, n=20)
     fig_node_latency(R, a.out, n=5)
-    M = model_check(R)
+    # The offline model check below is the previous MVA approximation. Keep
+    # it scoped to those policies; the New CAP per-class predictor is distinct.
+    M = model_check(R[R["policy"] != "NewCAP"])
     M.to_csv(os.path.join(T, "model_vs_measured.csv"), index=False)
     fig_model_check(M, a.out)
     for frac, n in [("0.5", 20), ("0.5", 5)]:
